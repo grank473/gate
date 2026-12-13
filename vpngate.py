@@ -405,6 +405,7 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
     idx_short = pick("countryshort", default=6)
     idx_ping = pick("ping")
     idx_score = pick("score")
+    idx_sessions = pick("numvpnsessions", "sessions")
     idx_config = pick("openvpn_configdata_base64")
     if idx_config is None:
         idx_config = next(
@@ -446,6 +447,7 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
                 "config_b64": cell(idx_config),
                 "ping": to_int(idx_ping),
                 "score": to_int(idx_score),
+                "sessions": to_int(idx_sessions),
             }
         )
     return rows
@@ -490,6 +492,7 @@ def parse_mirror_json(data: Any) -> list[dict[str, Any]]:
                 ).strip(),
                 "ping": as_int("ping"),
                 "score": as_int("score"),
+                "sessions": as_int("numvpnsessions") or as_int("sessions"),
             }
         )
     return rows
@@ -507,6 +510,7 @@ class Node:
     country_code: str
     ping: int | None = None
     score: int | None = None
+    sessions: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -517,6 +521,7 @@ class Node:
             "country_code": self.country_code,
             "ping": self.ping,
             "score": self.score,
+            "sessions": self.sessions,
         }
 
 
@@ -555,6 +560,7 @@ def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
                 country_code=(row.get("country_short") or "").strip().upper(),
                 ping=row.get("ping"),
                 score=row.get("score"),
+                sessions=row.get("sessions"),
             )
         )
     return nodes
@@ -583,8 +589,10 @@ def prioritize(nodes: list[Node]) -> list[Node]:
 # ---------------------------------------------------------------------------
 # 分类（以 Worker 的出口信息为准，缺失时才看 Operator 关键字）
 # ---------------------------------------------------------------------------
-def classify_network(org: str | None, is_datacenter: bool | None) -> str:
-    if is_datacenter is True:
+def classify_network(org: str | None, is_datacenter: bool | None, is_proxy: bool | None = None, is_hosting: bool | None = None) -> str:
+    # 纯净度硬过滤：出口被标 proxy/hosting/datacenter 的不算住宅（旧版只看 datacenter，
+    # 导致大量 clean55 被标 proxy 的节点混进 nodes.txt）
+    if is_datacenter is True or is_proxy is True or is_hosting is True:
         return "datacenter"
     if is_datacenter is False:
         return "residential"
@@ -643,6 +651,7 @@ def check_one(
         exit_info = payload.get("exit") or {}
         if success and exit_info:
             asn = exit_info.get("asn") or {}
+            privacy = exit_info.get("privacy") or {}
             org = str(asn.get("org") or asn.get("name") or "")
             result["exit"] = {
                 "ip": exit_info.get("ip"),
@@ -653,8 +662,15 @@ def check_one(
                 "asn": asn.get("asn"),
                 "org": org,
                 "is_datacenter": exit_info.get("is_datacenter"),
+                "is_proxy": exit_info.get("is_proxy", privacy.get("is_proxy")),
+                "is_hosting": privacy.get("is_hosting"),
             }
-            result["residential"] = classify_network(org, exit_info.get("is_datacenter"))
+            result["residential"] = classify_network(
+                org,
+                exit_info.get("is_datacenter"),
+                exit_info.get("is_proxy", privacy.get("is_proxy")),
+                privacy.get("is_hosting"),
+            )
         elif success:
             result["residential"] = "unknown"
         return result
@@ -715,6 +731,87 @@ def check_all(
         results.append(stub)
         timed_out += 1
     return results, timed_out
+
+
+# ---------------------------------------------------------------------------
+# 纯净度筛选（ip-api 出口 IP 批量核查，screening score，非 IPFinal 分）
+# ---------------------------------------------------------------------------
+_HOSTING_KEYWORDS = re.compile(
+    r"(vpn|proxy|softether|hosting|datacenter|data.?center|cloud|vps|colocation|m247|"
+    r"digitalocean|ovh|hetzner|choopa|vultr|linode|amazon|aws|google|microsoft|azure|"
+    r"oracle|alibaba|tencent|quadranet|reliablesite|psychz|netcup|contabo|leaseweb|nforce|servers?)",
+    re.I,
+)
+
+
+def assess_clean(r: dict[str, Any]) -> dict[str, Any]:
+    proxy = r.get("proxy") is True
+    hosting = r.get("hosting") is True
+    kind = str(r.get("type") or "").lower()
+    org_text = " ".join(str(r.get(k) or "") for k in ("isp", "org", "as", "asname", "type"))
+    risk = 0
+    if proxy:
+        risk += 45
+    if hosting:
+        risk += 25
+    if kind == "business":
+        risk += 6
+    if _HOSTING_KEYWORDS.search(org_text):
+        risk += 15
+    if r.get("mobile") is True:
+        risk = max(0, risk - 20)
+    if kind == "isp" and not proxy and not hosting:
+        risk = min(risk, 10)
+    risk = max(0, min(100, risk))
+    return {"clean": 100 - risk, "proxy": proxy, "hosting": hosting, "isp": r.get("isp") or r.get("org") or ""}
+
+
+def purity_screen(results: list[dict[str, Any]], session: requests.Session) -> None:
+    """对检测成功的出口 IP 做纯净度筛选：clean<90 或 proxy/hosting 标记的降为 datacenter，
+    不进 nodes.txt。筛选服务不可用时直接失败、保留上一版产物，不发布未筛选名单。"""
+    targets = [r for r in results if r.get("success") and (r.get("exit") or {}).get("ip")]
+    if not targets:
+        return
+    ips = sorted({str(r["exit"]["ip"]) for r in targets})
+    quality: dict[str, dict[str, Any]] = {}
+    for i in range(0, len(ips), 100):
+        batch = ips[i:i + 100]
+        last_error: Exception | None = None
+        for _attempt in range(2):
+            try:
+                resp = session.post(
+                    "http://ip-api.com/batch?fields=query,countryCode,isp,org,as,asname,type,mobile,proxy,hosting",
+                    json=[{"query": ip} for ip in batch],
+                    headers={"User-Agent": "VPNGateSSTP/1.0"},
+                    timeout=30,
+                )
+                if resp.status_code == 200:
+                    for row in resp.json():
+                        if isinstance(row, dict) and row.get("query"):
+                            quality[str(row["query"])] = assess_clean(row)
+                    last_error = None
+                    break
+                last_error = RuntimeError(f"ip-api HTTP {resp.status_code}")
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+            time.sleep(3)
+        if last_error is not None:
+            die("PURITY", f"纯净度筛选服务不可用（{last_error}），本次不发布（保留上一次产物）")
+    kept = dropped = 0
+    for r in targets:
+        q = quality.get(str(r["exit"]["ip"]))
+        if not q:
+            continue
+        r["exit"]["clean"] = q["clean"]
+        r["exit"]["proxy"] = q["proxy"]
+        r["exit"]["hosting"] = q["hosting"]
+        if q["clean"] < 90 or q["proxy"] or q["hosting"]:
+            if r.get("residential") == "residential":
+                dropped += 1
+            r["residential"] = "datacenter"
+        elif r.get("residential") == "residential":
+            kept += 1
+    log("PURITY", f"出口纯净度筛选：住宅保留 {kept}，clean<90/proxy/hosting 剔除 {dropped}")
 
 
 # ---------------------------------------------------------------------------
@@ -842,8 +939,19 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0),
         )
         residential = [n for n in nodes if n.get("residential") == "residential"]
-        others = [n for n in nodes if n.get("residential") != "residential"]
-        chosen = residential[: cfg.max_residential_per_country] + others[: cfg.max_datacenter_per_country]
+        residential.sort(key=lambda n: ((n.get("sessions") or 999) > 60, n.get("latency_ms") is None, n.get("latency_ms") or 0))
+        # 只出住宅节点：机房/未知/proxy 标记的一律不进 nodes.txt；同出口 IP 去重
+        chosen = []
+        seen_exit: set[str] = set()
+        for n in residential:
+            exit_ip = str((n.get("exit") or {}).get("ip") or "")
+            if exit_ip and exit_ip in seen_exit:
+                continue
+            if exit_ip:
+                seen_exit.add(exit_ip)
+            chosen.append(n)
+            if len(chosen) >= cfg.max_residential_per_country:
+                break
         counters = {"residential": 0, "datacenter": 0, "unknown": 0}
         for node in chosen:
             link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
@@ -977,6 +1085,8 @@ def main() -> None:
             f"成功率 {ratio:.1%} 低于阈值 {cfg.min_success_ratio:.1%}，"
             "本次不发布（保留上一次产物）；确认无误可调低 MIN_SUCCESS_RATIO",
         )
+
+    purity_screen(results, session)
 
     worker_host = urlsplit(cfg.worker_base).netloc or "unknown"
     data = build_outputs(
